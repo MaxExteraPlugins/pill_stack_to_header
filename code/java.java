@@ -1,6 +1,7 @@
 package com.maxplugins.pillstack;
 
 import android.content.SharedPreferences;
+import android.os.Looper;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
@@ -18,16 +19,18 @@ import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.RightSlidingDialogContainer;
 import org.telegram.ui.Stories.DialogStoriesCell;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class Main {
     private static final String TAG = "PillTabs";
@@ -46,15 +49,23 @@ public class Main {
     private static Object cachedStoriesCell = null;
     private static Boolean lastExpanded = null;
     private static boolean titleHidden = false;
-    private static final Set<Object> mainFragments = Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final Set<Object> mainFragments = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private static boolean pillMirrored = false;
-    private static boolean pillLayoutHooked = false;
+    private static View.OnLayoutChangeListener pillLayoutListener = null;
+    private static View pillLayoutListenerHost = null;
+    private static WeakReference<ViewGroup> origPillParentRef = null;
+    private static int origPillIndex = -1;
+    private static ViewGroup.LayoutParams origPillLayoutParams = null;
     private static boolean pillHiddenByPause = false;
     private static Object cachedRsc = null;
     private static int panelRecheckSeq = 0;
     private static int resumeRecheckSeq = 0;
     private static int moveSeq = 0;
     private static int panelWatchSeq = 0;
+
+    private static final Object NO_MEMBER = new Object();
+    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> fieldCache = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> methodCache = new ConcurrentHashMap<>();
 
     private static boolean settingHideTitle = true;
     private static boolean settingExpandedOnly = true;
@@ -83,23 +94,101 @@ public class Main {
     }
 
     public static void unload() {
+        loaded = false;
         panelRecheckSeq++;
         resumeRecheckSeq++;
         moveSeq++;
         panelWatchSeq++;
-        View pill = cachedPill;
-        if (pill != null && pillMirrored) {
-            try {
-                mirrorPillChildrenPositions(pill);
-            } catch (Exception e) {}
-        }
+        panelOpen = false;
+        pillMoved = false;
+        pendingMove = false;
+        pillVisibleState = null;
+        lastExpanded = null;
+        pillHiddenByPause = false;
         for (XC_MethodHook.Unhook h : hooks) {
             try {
                 h.unhook();
             } catch (Exception e) {}
         }
         hooks.clear();
-        loaded = false;
+
+        final View pill = cachedPill;
+        final Object ab = cachedActionBar;
+        final Object frag = fragmentRef;
+        final boolean wasMirrored = pillMirrored;
+        final View.OnLayoutChangeListener listener = pillLayoutListener;
+        final View listenerHost = pillLayoutListenerHost;
+        final ViewGroup origParent = origPillParentRef != null ? origPillParentRef.get() : null;
+        final int origIdx = origPillIndex;
+        final ViewGroup.LayoutParams origLp = origPillLayoutParams;
+
+        pillMirrored = false;
+        pillLayoutListener = null;
+        pillLayoutListenerHost = null;
+        origPillParentRef = null;
+        origPillIndex = -1;
+        origPillLayoutParams = null;
+        fragmentRef = null;
+        cachedPill = null;
+        cachedActionBar = null;
+        cachedStoriesCell = null;
+        cachedRsc = null;
+        mainFragments.clear();
+
+        Runnable restoreUi = new Runnable() {
+            @Override public void run() {
+                try {
+                    if (listener != null && listenerHost != null) {
+                        listenerHost.removeOnLayoutChangeListener(listener);
+                    }
+                    if (listener != null && pill != null && pill != listenerHost) {
+                        pill.removeOnLayoutChangeListener(listener);
+                    }
+                } catch (Exception e) {}
+                if (pill != null) {
+                    if (wasMirrored) {
+                        try {
+                            mirrorPillChildrenPositions(pill);
+                        } catch (Exception e) {}
+                    }
+                    try {
+                        pill.animate().cancel();
+                        pill.setAlpha(1f);
+                        pill.setTranslationX(0f);
+                        pill.setScaleX(1f);
+                        pill.setScaleY(1f);
+                        pill.setVisibility(View.VISIBLE);
+                    } catch (Exception e) {}
+                    if (origParent != null && pill.getParent() != origParent) {
+                        try {
+                            ViewParent curParent = pill.getParent();
+                            if (curParent instanceof ViewGroup) {
+                                ((ViewGroup) curParent).removeView(pill);
+                            }
+                            int insertIdx = origIdx >= 0 ? Math.min(origIdx, origParent.getChildCount()) : origParent.getChildCount();
+                            if (origLp != null) {
+                                origParent.addView(pill, insertIdx, origLp);
+                            } else {
+                                origParent.addView(pill, insertIdx);
+                            }
+                        } catch (Exception e) {}
+                    }
+                }
+                if (ab != null) {
+                    try { showTitle(ab); } catch (Exception e) {}
+                }
+                if (frag != null) {
+                    try { showExtraTitles(frag); } catch (Exception e) {}
+                }
+                invalidateAbCache();
+                savedOverlayColors.clear();
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            restoreUi.run();
+        } else {
+            runOnUI(restoreUi, 0);
+        }
     }
 
     public static void pyFlushConfig() {
@@ -136,19 +225,64 @@ public class Main {
         return Class.forName(name, true, ApplicationLoader.applicationContext.getClassLoader());
     }
 
-    private static Object gf(Object obj, String fieldName) {
-        if (obj == null) return null;
-        Class<?> c = obj.getClass();
-        while (c != null) {
+    private static Field resolveFieldCached(Class<?> cls, String fieldName) {
+        ConcurrentHashMap<String, Object> map = fieldCache.get(cls);
+        if (map == null) {
+            ConcurrentHashMap<String, Object> created = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, Object> prev = fieldCache.putIfAbsent(cls, created);
+            map = prev != null ? prev : created;
+        }
+        Object cached = map.get(fieldName);
+        if (cached != null) {
+            return cached == NO_MEMBER ? null : (Field) cached;
+        }
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
             try {
                 Field f = c.getDeclaredField(fieldName);
                 f.setAccessible(true);
-                return f.get(obj);
-            } catch (Exception e) {
+                map.put(fieldName, f);
+                return f;
+            } catch (NoSuchFieldException e) {
                 c = c.getSuperclass();
+            } catch (Throwable t) {
+                return null;
             }
         }
+        map.put(fieldName, NO_MEMBER);
         return null;
+    }
+
+    private static Method resolveMethodCached(Class<?> cls, String cacheKey, String methodName, Class<?>... paramTypes) {
+        ConcurrentHashMap<String, Object> map = methodCache.get(cls);
+        if (map == null) {
+            ConcurrentHashMap<String, Object> created = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, Object> prev = methodCache.putIfAbsent(cls, created);
+            map = prev != null ? prev : created;
+        }
+        Object cached = map.get(cacheKey);
+        if (cached != null) {
+            return cached == NO_MEMBER ? null : (Method) cached;
+        }
+        try {
+            Method m = cls.getMethod(methodName, paramTypes);
+            m.setAccessible(true);
+            map.put(cacheKey, m);
+            return m;
+        } catch (Throwable t) {
+            map.put(cacheKey, NO_MEMBER);
+            return null;
+        }
+    }
+
+    private static Object gf(Object obj, String fieldName) {
+        if (obj == null || fieldName == null) return null;
+        try {
+            Field f = resolveFieldCached(obj.getClass(), fieldName);
+            return f != null ? f.get(obj) : null;
+        } catch (Throwable e) {
+            return null;
+        }
     }
 
     private static void runOnUI(Runnable r, long delay) {
@@ -248,18 +382,30 @@ public class Main {
 
     private static void stc(Object v, int color) {
         if (v == null) return;
-        try { v.getClass().getMethod("setTextColor", int.class).invoke(v, color); } catch (Exception e) {}
+        try {
+            Method m = resolveMethodCached(v.getClass(), "setTextColor#I", "setTextColor", int.class);
+            if (m != null) m.invoke(v, color);
+        } catch (Exception e) {}
     }
 
     private static void sec(Object v, int color) {
         if (v == null) return;
-        try { v.getClass().getMethod("setEmojiColor", int.class).invoke(v, color); } catch (Exception e) {}
+        try {
+            Method m = resolveMethodCached(v.getClass(), "setEmojiColor#I", "setEmojiColor", int.class);
+            if (m != null) m.invoke(v, color);
+        } catch (Exception e) {}
     }
 
     private static Integer gtc(Object v) {
         if (v == null) return null;
-        try { return (Integer) v.getClass().getMethod("getTextColor").invoke(v); } catch (Exception e) {}
-        try { return (Integer) v.getClass().getMethod("getCurrentTextColor").invoke(v); } catch (Exception e) {}
+        try {
+            Method m = resolveMethodCached(v.getClass(), "getTextColor#", "getTextColor");
+            if (m != null) return (Integer) m.invoke(v);
+        } catch (Exception e) {}
+        try {
+            Method m = resolveMethodCached(v.getClass(), "getCurrentTextColor#", "getCurrentTextColor");
+            if (m != null) return (Integer) m.invoke(v);
+        } catch (Exception e) {}
         return null;
     }
 
@@ -386,7 +532,10 @@ public class Main {
                                 invalidateAbCache();
                                 titleHidden = false;
                                 pillMirrored = false;
-                                pillLayoutHooked = false;
+                                detachPillLayoutListener();
+                                origPillParentRef = null;
+                                origPillIndex = -1;
+                                origPillLayoutParams = null;
                                 pillHiddenByPause = false;
                                 panelOpen = false;
                                 pillMoved = false;
@@ -600,45 +749,33 @@ public class Main {
         } catch (Exception e) {}
     }
 
-    private static void hookPillLayout(final View pillStack) {
-        if (pillLayoutHooked) return;
-        Class<?> cls = pillStack.getClass();
-        Method target = null;
-        while (cls != null) {
-            for (Method m : cls.getDeclaredMethods()) {
-                if ("onLayout".equals(m.getName())) {
-                    try {
-                        if (m.getParameterTypes().length == 5) {
-                            target = m;
-                            break;
-                        }
-                    } catch (Exception e) {}
-                }
-            }
-            if (target != null) break;
-            try {
-                cls = cls.getSuperclass();
-                if (cls == null || "android.view.View".equals(cls.getName())) break;
-            } catch (Exception e) {
-                break;
-            }
-        }
-        if (target == null) return;
+    private static void detachPillLayoutListener() {
         try {
-            target.setAccessible(true);
-            XC_MethodHook.Unhook h = XposedBridge.hookMethod(target, new XC_MethodHook() {
-                @Override public void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        if (!pillMirrored) return;
-                        View pill = cachedPill;
-                        if (pill == null || pill != param.thisObject) return;
-                        mirrorPillChildrenPositions(pill);
-                    } catch (Exception e) {}
-                }
-            });
-            if (h != null) hooks.add(h);
-            pillLayoutHooked = true;
+            if (pillLayoutListener != null && pillLayoutListenerHost != null) {
+                pillLayoutListenerHost.removeOnLayoutChangeListener(pillLayoutListener);
+            }
         } catch (Exception e) {}
+        pillLayoutListener = null;
+        pillLayoutListenerHost = null;
+    }
+
+    private static void hookPillLayout(final View pillStack) {
+        if (pillStack == null) return;
+        if (pillLayoutListenerHost == pillStack && pillLayoutListener != null) return;
+        detachPillLayoutListener();
+        pillLayoutListener = new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                       int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                try {
+                    if (!loaded || !pillMirrored) return;
+                    if (v != cachedPill) return;
+                    mirrorPillChildrenPositions(v);
+                } catch (Exception e) {}
+            }
+        };
+        pillLayoutListenerHost = pillStack;
+        pillStack.addOnLayoutChangeListener(pillLayoutListener);
     }
 
     private static void refreshPillLayout(Object fragment) {
@@ -1095,6 +1232,12 @@ public class Main {
             lp.rightMargin = 0;
         }
         if (parent != actionBar) {
+            if (parent instanceof ViewGroup) {
+                ViewGroup origParent = (ViewGroup) parent;
+                origPillParentRef = new WeakReference<>(origParent);
+                origPillIndex = origParent.indexOfChild(pillStack);
+                origPillLayoutParams = pillStack.getLayoutParams();
+            }
             try {
                 ((ViewGroup) parent).removeView(pillStack);
             } catch (Exception e) {
